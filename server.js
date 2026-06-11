@@ -1,21 +1,40 @@
 // ══════════════════════════════════════════════
-//  AL CINE CON PAPÁ — Servidor Backend
-//  Express + WebSocket · Red Local compartida
+//  AL CINE CON PAPÁ — Servidor Backend (MongoDB)
+//  Express + WebSocket + Mongoose
 // ══════════════════════════════════════════════
 
+require('dotenv').config();
 const express = require('express');
 const http = require('http');
 const { WebSocketServer } = require('ws');
 const path = require('path');
-const fs = require('fs');
 const os = require('os');
+const mongoose = require('mongoose');
 
 const app = express();
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
 const PORT = process.env.PORT || 3000;
-const DB_FILE = path.join(__dirname, 'db.json');
+const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/alcineconpapa';
+
+// ── MongoDB Connection & Model ────────────────
+mongoose.connect(MONGODB_URI)
+  .then(() => console.log('🟢 Conectado a la base de datos MongoDB'))
+  .catch(err => {
+    console.error('🔴 Error crítico al conectar a MongoDB:', err.message);
+    console.error('👉 Asegúrate de haber configurado MONGODB_URI en tus variables de entorno.');
+  });
+
+const stateSchema = new mongoose.Schema({
+  id: { type: String, default: 'global' },
+  password: { type: String },
+  config: { type: Object },
+  boletos: { type: Object },
+  scans: { type: Array }
+}, { strict: false });
+
+const SystemState = mongoose.model('SystemState', stateSchema);
 
 // ── Default state ──────────────────────────────
 const DEFAULT_STATE = {
@@ -39,25 +58,27 @@ const DEFAULT_STATE = {
   scans: []
 };
 
-// ── DB helpers ────────────────────────────────
-function loadDB() {
+// ── DB helpers (Asincrónicos) ─────────────────
+async function loadDB() {
   try {
-    if (!fs.existsSync(DB_FILE)) {
-      fs.writeFileSync(DB_FILE, JSON.stringify(DEFAULT_STATE, null, 2));
-      return JSON.parse(JSON.stringify(DEFAULT_STATE));
+    let doc = await SystemState.findOne({ id: 'global' }).lean();
+    if (!doc) {
+      doc = await SystemState.create({ id: 'global', ...DEFAULT_STATE });
     }
-    return JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+    return doc;
   } catch (e) {
-    console.error('Error loading DB:', e.message);
-    return JSON.parse(JSON.stringify(DEFAULT_STATE));
+    console.error('Error loading DB from MongoDB:', e.message);
+    return JSON.parse(JSON.stringify(DEFAULT_STATE)); // Fallback in-memory en caso de fallo temporal
   }
 }
 
-function saveDB(state) {
+async function saveDB(state) {
   try {
-    fs.writeFileSync(DB_FILE, JSON.stringify(state, null, 2));
+    // Eliminar _id y __v si vienen del .lean() para evitar errores de inmutabilidad en MongoDB
+    const { _id, __v, ...dataToSave } = state; 
+    await SystemState.updateOne({ id: 'global' }, { $set: dataToSave }, { upsert: true });
   } catch (e) {
-    console.error('Error saving DB:', e.message);
+    console.error('Error saving DB to MongoDB:', e.message);
   }
 }
 
@@ -71,10 +92,9 @@ function broadcast(event, data) {
   });
 }
 
-wss.on('connection', (ws) => {
+wss.on('connection', async (ws) => {
   console.log('📱 Cliente conectado via WebSocket');
-  // Send current state to new client immediately
-  const state = loadDB();
+  const state = await loadDB();
   ws.send(JSON.stringify({ event: 'init', data: state }));
 
   ws.on('close', () => console.log('📱 Cliente desconectado'));
@@ -85,7 +105,7 @@ wss.on('connection', (ws) => {
 app.use(express.json());
 app.use(express.static(__dirname));
 
-// CORS headers (por si se accede desde otro origen)
+// CORS headers
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
@@ -111,7 +131,7 @@ function seatLabel(asiento) {
 
 function getSoldSeats(state, salaId) {
   const sold = new Set();
-  Object.values(state.boletos).forEach(b => {
+  Object.values(state.boletos || {}).forEach(b => {
     if (b.sala === salaId && b.asiento) {
       sold.add(`${b.asiento.fila}-${b.asiento.col}`);
     }
@@ -132,7 +152,7 @@ function getNextAvailableSeat(state, salaId) {
 }
 
 function getStats(state) {
-  const boletos = Object.values(state.boletos);
+  const boletos = Object.values(state.boletos || {});
   const result = {
     total: boletos.length,
     padres: boletos.filter(b => b.tipo === 'padre').length,
@@ -166,41 +186,41 @@ function getStats(state) {
   return result;
 }
 
-// ── API Routes ────────────────────────────────
+// ── API Routes (Async) ────────────────────────
 
 // GET /api/state — estado completo
-app.get('/api/state', (req, res) => {
-  const state = loadDB();
+app.get('/api/state', async (req, res) => {
+  const state = await loadDB();
   res.json(state);
 });
 
 // GET /api/stats — solo estadísticas
-app.get('/api/stats', (req, res) => {
-  const state = loadDB();
+app.get('/api/stats', async (req, res) => {
+  const state = await loadDB();
   res.json(getStats(state));
 });
 
 // POST /api/boletos — crear boleto(s)
-// Body: { tipo, salaId, peliculaId, asiento, cantidad }
-app.post('/api/boletos', (req, res) => {
+app.post('/api/boletos', async (req, res) => {
   const { tipo, salaId, peliculaId, asiento, cantidad } = req.body;
   if (!tipo || !salaId || !peliculaId) {
     return res.status(400).json({ error: 'Faltan campos: tipo, salaId, peliculaId' });
   }
 
-  const state = loadDB();
+  const state = await loadDB();
   const count = Math.min(cantidad || 1, 100);
   const created = [];
 
   for (let i = 0; i < count; i++) {
     const id = generarId();
-    // asiento: si viene en body úsalo, si count>1 auto-asignar
     let seat = asiento || null;
     if (!seat && count === 1) {
       seat = getNextAvailableSeat(state, salaId);
     } else if (count > 1) {
       seat = getNextAvailableSeat(state, salaId);
     }
+    
+    if (!state.boletos) state.boletos = {};
     state.boletos[id] = {
       id, tipo, sala: salaId, pelicula: peliculaId,
       asiento: seat,
@@ -211,14 +231,13 @@ app.post('/api/boletos', (req, res) => {
     created.push(state.boletos[id]);
   }
 
-  saveDB(state);
+  await saveDB(state);
   broadcast('update', { type: 'boleto_created', boletos: created, stats: getStats(state) });
   res.json({ ok: true, boletos: created });
 });
 
 // POST /api/scan — escanear y validar boleto
-// Body: { qrPayload, salaScanId }
-app.post('/api/scan', (req, res) => {
+app.post('/api/scan', async (req, res) => {
   const { qrPayload, salaScanId } = req.body;
   if (!qrPayload) return res.status(400).json({ error: 'qrPayload requerido' });
 
@@ -228,7 +247,6 @@ app.post('/api/scan', (req, res) => {
     const obj = JSON.parse(qrPayload);
     if (obj.app === 'alcinepapa' && obj.id) boletoId = obj.id;
   } catch {
-    // Try raw ID
     if (/^B[A-Z0-9]+$/.test(qrPayload.trim())) boletoId = qrPayload.trim();
   }
 
@@ -236,7 +254,7 @@ app.post('/api/scan', (req, res) => {
     return res.json({ ok: false, tipo: 'invalid', msg: 'QR no reconocido', detail: 'Este código no pertenece al sistema.' });
   }
 
-  const state = loadDB();
+  const state = await loadDB();
   const b = state.boletos[boletoId];
 
   if (!b) {
@@ -263,8 +281,11 @@ app.post('/api/scan', (req, res) => {
     boletoId, tipo: b.tipo, sala: state.boletos[boletoId].escaneadoEn,
     pelicula: b.pelicula, asiento: b.asiento, at: now
   };
+  
+  if (!state.scans) state.scans = [];
   state.scans.push(scanEntry);
-  saveDB(state);
+  
+  await saveDB(state);
 
   const tipoLabel = b.tipo === 'padre' ? '👨 Padre' : '👧 Hijo/a';
   const pel = state.config.peliculas.find(p => p.id === b.pelicula);
@@ -282,36 +303,36 @@ app.post('/api/scan', (req, res) => {
 });
 
 // PUT /api/config — guardar configuración
-app.put('/api/config', (req, res) => {
+app.put('/api/config', async (req, res) => {
   const { password, config } = req.body;
-  const state = loadDB();
+  const state = await loadDB();
   if (password !== undefined) state.password = password;
   if (config !== undefined) state.config = { ...state.config, ...config };
-  saveDB(state);
+  await saveDB(state);
   broadcast('update', { type: 'config', config: state.config });
   res.json({ ok: true });
 });
 
 // POST /api/auth — verificar contraseña
-app.post('/api/auth', (req, res) => {
+app.post('/api/auth', async (req, res) => {
   const { password } = req.body;
-  const state = loadDB();
+  const state = await loadDB();
   res.json({ ok: password === state.password });
 });
 
 // DELETE /api/reset — borrar todos los datos
-app.delete('/api/reset', (req, res) => {
-  const state = loadDB();
+app.delete('/api/reset', async (req, res) => {
+  const state = await loadDB();
   state.boletos = {};
   state.scans = [];
-  saveDB(state);
+  await saveDB(state);
   broadcast('update', { type: 'reset' });
   res.json({ ok: true });
 });
 
 // GET /api/boletos/:id — info de un boleto
-app.get('/api/boletos/:id', (req, res) => {
-  const state = loadDB();
+app.get('/api/boletos/:id', async (req, res) => {
+  const state = await loadDB();
   const b = state.boletos[req.params.id];
   if (!b) return res.status(404).json({ error: 'No encontrado' });
   res.json(b);
@@ -319,7 +340,6 @@ app.get('/api/boletos/:id', (req, res) => {
 
 // ── Start ─────────────────────────────────────
 server.listen(PORT, '0.0.0.0', () => {
-  // Find local IP
   const interfaces = os.networkInterfaces();
   let localIP = 'localhost';
   for (const name of Object.keys(interfaces)) {
@@ -334,10 +354,9 @@ server.listen(PORT, '0.0.0.0', () => {
 
   console.log('\n🎬 ═══════════════════════════════════════');
   console.log('   AL CINE CON PAPÁ — Servidor iniciado');
+  console.log('   🚀 Motor de BD: MongoDB Atlas / Local');
   console.log('═════════════════════════════════════════');
   console.log(`\n   🖥️  En este PC:     http://localhost:${PORT}`);
   console.log(`   📱  Otros disp.:   http://${localIP}:${PORT}`);
-  console.log('\n   Comparte la URL de red con celulares');
-  console.log('   y tabletas conectados al mismo WiFi');
   console.log('\n═════════════════════════════════════════\n');
 });
